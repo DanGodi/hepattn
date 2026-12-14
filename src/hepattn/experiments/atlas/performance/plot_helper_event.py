@@ -6,7 +6,7 @@ from .style_sheet import FIG_W, FIG_H_1ROW, FIG_DPI
 from .utils import custom_hist_v1, custom_hist_v2, update_stylesheet
 
 
-def compute_jet_residual_dict(matched_jets_dict, dr_cut=0.1, leading_N_jets=999, pt_min=10, eta_max=2.5):
+def compute_jet_residual_dict(matched_jets_dict, dr_cut=0.1, leading_N_jets=999, pt_min=10, eta_max=3.5):
     '''
     Args:
         matched_jets: {name: (truth, reco), ...]

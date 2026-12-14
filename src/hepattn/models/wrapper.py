@@ -27,6 +27,7 @@ class ModelWrapper(LightningModule):
         self.optimizer = optimizer
         self.lrs_config = lrs_config
         self.mtl = mtl
+        self.skip_test_loss = False
 
         # If we are doing multi-task-learning, optimisation step must be done manually
         if mtl:
@@ -140,8 +141,8 @@ class ModelWrapper(LightningModule):
         inputs, targets = batch
         outputs = self.model(inputs)
 
-        # Calculate loss to also run matching
-        losses = self.model.loss(outputs, targets)
+        # Calculate loss to also run matching (a callback can set skip_test_loss to skip both)
+        losses = None if self.skip_test_loss else self.model.loss(outputs, targets)
 
         # Get the predictions from the model
         preds = self.model.predict(outputs)

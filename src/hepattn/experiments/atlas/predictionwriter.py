@@ -94,13 +94,19 @@ def load_convert_h5(filepath):
 
 
 class PflowPredictionWriter(Callback):
-    def __init__(self) -> None:
+    def __init__(self, write_dense: bool = True) -> None:
+        """write_dense=False skips the per-node object_masks/incidence arrays and the
+        loss (so no matching runs). The ROOT output keeps the same particles, in query
+        order; the truth fields in the h5 are then not aligned with the predictions.
+        """
         super().__init__()
+        self.write_dense = write_dense
 
     def setup(self, trainer: Trainer, module: LightningModule, stage: str) -> None:
         if stage != "test":
             return
 
+        module.skip_test_loss = not self.write_dense
         self.writer = None
 
         # basic properties
@@ -146,7 +152,7 @@ class PflowPredictionWriter(Callback):
             dtypes = {k: v.dtype for k, v in to_write.items()}
             shapes = {k: (self.num_events, *v.shape[1:]) for k, v in to_write.items()}
             self.writer = H5Writer(
-                jets_name="events",
+                global_objects_name="events",  # was jets_name in older atlas-ftag-tools
                 dst=self.output_path,
                 dtypes=dtypes,
                 shapes=shapes,
@@ -186,21 +192,22 @@ class PflowPredictionWriter(Callback):
             )
 
         # masks
-        to_write["object_masks"] = {}
-        to_write["object_masks"]["targets"] = u2s(
-            targets["particle_node_valid"].cpu().unsqueeze(-1).numpy(),
-            dtype=np.dtype([("truth_masks", "i8")]),
-        )
-        # to_write["object_masks"]["preds"] = u2s(
-        #     preds['mask']["pflow_node_valid"].cpu().unsqueeze(-1).float().numpy(),
-        #     dtype=np.dtype([("mask_logits", np.float32)]),
-        # )
-        to_write["object_masks"]["preds"] = u2s(
-            outputs["mask"]["pflow_node_logit"].cpu().unsqueeze(-1).float().numpy(),
-            dtype=np.dtype([("mask_logits", np.float32)]),
-        )
+        if self.write_dense:
+            to_write["object_masks"] = {}
+            to_write["object_masks"]["targets"] = u2s(
+                targets["particle_node_valid"].cpu().unsqueeze(-1).numpy(),
+                dtype=np.dtype([("truth_masks", "i8")]),
+            )
+            # to_write["object_masks"]["preds"] = u2s(
+            #     preds['mask']["pflow_node_valid"].cpu().unsqueeze(-1).float().numpy(),
+            #     dtype=np.dtype([("mask_logits", np.float32)]),
+            # )
+            to_write["object_masks"]["preds"] = u2s(
+                outputs["mask"]["pflow_node_logit"].cpu().unsqueeze(-1).float().numpy(),
+                dtype=np.dtype([("mask_logits", np.float32)]),
+            )
 
-        if "particle_incidence" in targets and "incidence" in preds:
+        if self.write_dense and "particle_incidence" in targets and "incidence" in preds:
             to_write["incidence"] = {}
             to_write["incidence"]["targets"] = u2s(
                 targets["particle_incidence"].cpu().unsqueeze(-1).numpy(),

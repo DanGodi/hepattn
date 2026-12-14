@@ -4,7 +4,9 @@ import awkward as ak
 from tqdm import tqdm
 from copy import deepcopy
 import gc
-from ..utility.helper_dicts import pdgid_class_dict, class_mass_dict
+# helper_dicts lives in this package, not in a sibling `utility` package as it did
+# in the upstream hgpflow_v2 layout this was vendored from.
+from .helper_dicts import pdgid_class_dict, class_mass_dict
 
 
 def load_predictions(pred_path, threshold=0.5, load_hung_matched_truth=False, model_name='hgpflow',

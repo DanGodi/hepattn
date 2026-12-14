@@ -1366,3 +1366,148 @@ class IncidenceBasedRegressionTask(RegressionTask):
         loss = loss.mean(dim=-1)  # (B, N) — average over fields, keep per-object
         loss[~mask] = 0.0
         return {self.loss_fn_name: self.loss_weight * loss}
+
+class IncidenceBasedMoGRegressionTask(IncidenceBasedRegressionTask):
+    def __init__(self, *args, num_components: int = 3, sample: bool = False, **kwargs):
+        """IncidenceBasedRegressionTask that predicts a mixture of Gaussians per particle instead of a point.
+
+        For each component the net outputs a weight logit plus a mean and a log-width per field, so its
+        output_size must be num_components * (1 + 2 * len(fields)). The loss is the negative log-likelihood
+        of the target. The "_regr" output is the mixture mean (or, with sample=True, one draw from the
+        mixture at predict time), so the matching cost, the metrics and the prediction writer are unchanged.
+        """
+        super().__init__(*args, **kwargs)
+        self.num_components = num_components
+        self.sample = sample
+        self.outputs += [self.output_object + "_mog_logits", self.output_object + "_mog_mu", self.output_object + "_mog_log_sigma"]
+
+    def forward(self, x: dict[str, Tensor]) -> dict[str, Tensor]:
+        # Same net inputs as the parent: query embedding, proxy, charge flag and incidence-weighted node embedding
+        inc = x["incidence"].detach()
+        proxy_feats, is_charged, (proxy_feats_charged, proxy_feats_neutral) = self.get_proxy_feats(inc, x, class_probs=x["class_probs"].detach())
+        input_data = torch.cat([x[self.input_object + "_embed"], proxy_feats, is_charged.unsqueeze(-1)], -1)
+        if self.use_nodes:
+            masked_embed = x[self.input_hit + "_embed"] * x[self.input_hit + "_valid"].unsqueeze(-1)
+            input_data = torch.cat([input_data, torch.bmm(inc, masked_embed)], dim=-1)
+
+        # float32 from here on: the likelihood needs more precision than mixed-precision autocast gives
+        raw = self.net(input_data).float()
+        n, k = self.num_components, self.k
+        logits = raw[..., :n]
+        mu = raw[..., n : n + n * k].unflatten(-1, (n, k))
+        # Widths are kept within [1e-4, 20] in scaled units
+        log_sigma = raw[..., n + n * k :].unflatten(-1, (n, k)).clamp(-9.0, 3.0)
+
+        # As in the parent, the net corrects the proxy
+        proxy = proxy_feats.float().unsqueeze(-2)
+        mu = mu + proxy if self.mode == "offset" else mu * proxy
+        mean = (logits.softmax(-1).unsqueeze(-1) * mu).sum(-2)
+
+        return {
+            self.output_object + "_regr": mean,
+            self.output_object + "_proxy_regr": proxy_feats,
+            self.output_object + "_proxy_ch_regr": proxy_feats_charged,
+            self.output_object + "_proxy_neut_regr": proxy_feats_neutral,
+            self.output_object + "_is_charged": is_charged,
+            self.output_object + "_mog_logits": logits,
+            self.output_object + "_mog_mu": mu,
+            self.output_object + "_mog_log_sigma": log_sigma,
+        }
+
+    def predict(self, outputs: dict[str, Tensor]) -> dict[str, Tensor]:
+        if self.sample:
+            # Pick a component per particle from the weights, then draw from that Gaussian
+            comp = torch.distributions.Categorical(logits=outputs[self.output_object + "_mog_logits"]).sample()
+            idx = comp[..., None, None].expand(*comp.shape, 1, self.k)
+            mu = outputs[self.output_object + "_mog_mu"].gather(-2, idx).squeeze(-2)
+            sigma = outputs[self.output_object + "_mog_log_sigma"].gather(-2, idx).squeeze(-2).exp()
+            outputs = outputs | {self.output_object + "_regr": mu + sigma * torch.randn_like(mu)}
+        return super().predict(outputs)
+
+    def loss(self, outputs: dict[str, Tensor], targets: dict[str, Tensor]) -> dict[str, Tensor]:
+        # Only compute loss for valid targets
+        mask = targets[self.target_object + "_valid"]
+        target = torch.stack([targets[self.target_object + "_" + field] for field in self.fields], dim=-1)[mask].float()
+        log_weights = outputs[self.output_object + "_mog_logits"][mask].log_softmax(-1)
+        mu = outputs[self.output_object + "_mog_mu"][mask]
+        log_sigma = outputs[self.output_object + "_mog_log_sigma"][mask]
+
+        # Log-density of the target under each component, then under the mixture
+        z = (target.unsqueeze(-2) - mu) * torch.exp(-log_sigma)
+        log_prob = (-0.5 * z**2 - log_sigma - 0.5 * math.log(2 * math.pi)).sum(-1)
+        nll = -torch.logsumexp(log_weights + log_prob, dim=-1)
+
+        # Per field, to stay on the scale of the parent's field-averaged loss
+        return {"nll": self.loss_weight * nll.mean() / self.k}
+
+
+class IncidenceDirichletRegressionTask(IncidenceRegressionTask):
+    def __init__(self, *args, nll_weight: float = 1.0, eps: float = 1e-3, sample: bool = False, **kwargs):
+        """IncidenceRegressionTask in which each node's split over the objects follows a Dirichlet distribution.
+
+        The object-node scores are the log-parameters: the mean split is the parent's softmax, and the overall
+        level of a node's scores sets how far the draws spread around it. The negative log-likelihood of the
+        target split is added to the parent's losses. With sample=True the "_incidence" output is one draw
+        per node instead of the mean.
+        """
+        super().__init__(*args, **kwargs)
+        self.nll_weight = nll_weight
+        self.eps = eps
+        self.sample = sample
+        self.outputs += [self.output_object + "_log_alpha"]
+
+    def forward(self, x: dict[str, Tensor]) -> dict[str, Tensor]:
+        x_object = self.net(x[self.input_object + "_embed"])
+        x_hit = self.node_net(x[self.input_hit + "_embed"])
+        log_alpha = torch.einsum("bqe,ble->bql", x_object, x_hit).float().clamp(-20.0, 10.0)
+
+        if self.sample:
+            # Log of a Gamma(alpha) draw per entry, in a form that does not underflow for small alpha
+            alpha = log_alpha.exp()
+            log_draw = torch.distributions.Gamma(alpha + 1, 1.0).sample().log() + torch.rand_like(alpha).log() / alpha
+            incidence = log_draw.softmax(dim=1)
+        else:
+            incidence = log_alpha.softmax(dim=1)
+        incidence = incidence * x[self.input_hit + "_valid"].unsqueeze(1)
+
+        return {self.output_object + "_incidence": incidence, self.output_object + "_log_alpha": log_alpha}
+
+    def loss(self, outputs: dict[str, Tensor], targets: dict[str, Tensor]) -> dict[str, Tensor]:
+        losses = super().loss(outputs, targets)
+        alpha = outputs[self.output_object + "_log_alpha"].exp()
+
+        # The objects that own part of a node keep their own share and all the others are merged into one.
+        # The likelihood stays exact, and only that one share has to be moved away from zero.
+        owner = targets[self.target_object + "_" + self.input_hit + "_valid"] & targets[self.target_object + "_valid"].unsqueeze(-1)
+        target = targets[self.target_object + "_incidence"].float() * owner
+        alpha_rest = (alpha * ~owner).sum(1)
+        target_rest = (1 - target.sum(1)).clamp(min=0)
+
+        norm = 1 + self.eps * (owner.sum(1) + 1)
+        log_target = ((target + self.eps) / norm.unsqueeze(1)).log()
+        log_target_rest = ((target_rest + self.eps) / norm).log()
+
+        log_prob = torch.lgamma(alpha.sum(1)) - (torch.lgamma(alpha) * owner).sum(1) - torch.lgamma(alpha_rest)
+        log_prob = log_prob + ((alpha - 1) * log_target * owner).sum(1) + (alpha_rest - 1) * log_target_rest
+
+        losses["dirichlet_nll"] = -self.nll_weight * log_prob[targets[self.input_hit + "_valid"]].mean()
+        return losses
+
+
+class SampledObjectClassificationTask(ObjectClassificationTask):
+    def __init__(self, *args, sample: bool = False, **kwargs):
+        """ObjectClassificationTask that, with sample=True, draws each object's class from the predicted probabilities.
+
+        The drawn class is returned as one-hot log-probabilities, so everything that takes the argmax uses it.
+        """
+        super().__init__(*args, **kwargs)
+        self.sample = sample
+
+    def forward(self, x: dict[str, Tensor]) -> dict[str, Tensor]:
+        outputs = super().forward(x)
+        if self.sample:
+            # The class weights of the loss scale the predicted probabilities, so they are divided out first
+            logits = outputs[self.output_object + "_class_prob"].float() - self.class_weights.log()
+            drawn = torch.distributions.Categorical(logits=logits).sample()
+            outputs[self.output_object + "_class_prob"] = torch.nn.functional.one_hot(drawn, logits.shape[-1]).float().log()
+        return outputs

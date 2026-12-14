@@ -1,4 +1,5 @@
 import gc
+import hashlib
 import json
 import os
 import shutil
@@ -378,12 +379,15 @@ class ATLASDataset(Dataset):
 
         particle_class = self.particle_class[particle_start:particle_end]
 
+        # track_particle_idx < 0 (-9999): the track has no truth particle in the list (fake, or a Geant4
+        # secondary such as a conversion e+- or V0 daughter, which MLTree drops from the truth list)
         track_particle_idx = torch.tensor(self.aux_data_array["track_particle_idx"][idx], dtype=torch.int64)
+        track_has_particle = track_particle_idx >= 0
         if self.is_inference:
             trackless_particle_mask = torch.zeros_like(particle_class, dtype=torch.bool)
         else:
             trackless_particle_mask = torch.ones_like(particle_class, dtype=torch.bool)
-            trackless_particle_mask[track_particle_idx] = False
+            trackless_particle_mask[track_particle_idx[track_has_particle]] = False
 
             trackless_chhad_and_e_mask = trackless_particle_mask & (particle_class < 2)
             trackless_muon_mask = trackless_particle_mask & (particle_class == 2)
@@ -419,12 +423,12 @@ class ATLASDataset(Dataset):
         incidence_matrix = np.zeros((self.num_objects, n_nodes))
         indicator = torch.zeros(self.num_objects)
 
-        part_idx = self.aux_data_array["track_particle_idx"][idx]
+        # tracks without a truth particle get no entry here; their empty column is given its own
+        # fake row below (indicator 0, class 5), like topoclusters without a particle
+        part_idx = np.asarray(self.aux_data_array["track_particle_idx"][idx])
         track_idx = np.arange(len(part_idx))
-        if self.is_inference:
-            part_idx[part_idx < 0] = 0
-        # print(incidence_matrix.shape, part_idx.shape, track_idx.shape, idx)
-        incidence_matrix[part_idx, track_idx] = 1.0
+        linked = part_idx >= 0
+        incidence_matrix[part_idx[linked], track_idx[linked]] = 1.0
 
         topo_idx = self.aux_data_array["topo2particle_topo_idx"][idx]
         part_idx = self.aux_data_array["topo2particle_particle_idx"][idx]
@@ -953,7 +957,9 @@ class MemmapATLASDataset(ATLASDataset):
 
         assert is_valid_file(filepath), f"Invalid file: {filepath}"
 
-        cache_key = f"{Path(filepath).stem}_{num_events}_{max_nodes}_{num_objects}_{int(remove_wrong_idxs)}"
+        # the full path goes into the key: different datasets share file names (JZ_all_train.root)
+        path_hash = hashlib.md5(str(Path(filepath).resolve()).encode()).hexdigest()[:8]
+        cache_key = f"{Path(filepath).stem}_{path_hash}_{num_events}_{max_nodes}_{num_objects}_{int(remove_wrong_idxs)}"
         cache_dir = Path(os.environ.get("TMPDIR", "/tmp")) / "atlas_memmap" / cache_key
 
         distributed = dist.is_available() and dist.is_initialized()

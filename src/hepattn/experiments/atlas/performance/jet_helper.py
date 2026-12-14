@@ -8,9 +8,12 @@ from .cheap_jet import CheapJet
 
 
 class JetHelper:
-    def __init__(self, radius, algo='antikt'):
+    def __init__(self, radius, algo='antikt', pt_min=8, n_const_min=2, eta_max=4.0):
         self.radius = radius
         self.algo = algo
+        self.pt_min = pt_min
+        self.n_const_min = n_const_min
+        self.eta_max = eta_max
         assert algo in ['antikt', 'genkt'], f'Jet algorithm {algo} not implemented!'
         
 
@@ -21,6 +24,7 @@ class JetHelper:
 
         print('Jet clustering algorithm: ', algo)
         print('Jet clustering radius: ', self.radius)
+        print(f'Jet selection: pt > {self.pt_min} GeV, n_const >= {self.n_const_min}, |eta| < {self.eta_max}')
 
 
     def GetVectors(self, pt_array, eta_array, phi_array, fourth_array, fourth_name):
@@ -63,7 +67,10 @@ class JetHelper:
 
         return jet_map
 
-    def getPtSortedJets(self, four_vectors, pt_min=8, n_const_min=2, eta_max=2.5, get_constituent_idxs=False):
+    def getPtSortedJets(self, four_vectors, pt_min=None, n_const_min=None, eta_max=None, get_constituent_idxs=False):
+        pt_min = self.pt_min if pt_min is None else pt_min
+        n_const_min = self.n_const_min if n_const_min is None else n_const_min
+        eta_max = self.eta_max if eta_max is None else eta_max
         cs = self.GetClusterSequence(four_vectors)
         jets = cs.inclusive_jets(ptmin=pt_min)
         jets = fj.sorted_by_pt(jets)
@@ -76,7 +83,7 @@ class JetHelper:
         return zip(jets, n_constituents, constituent_idxs)
 
 
-    def getPtSortedCheapJets(self, four_vectors, pt_min=8, n_const_min=2, eta_max=2.5, store_constituent_idxs=False):
+    def getPtSortedCheapJets(self, four_vectors, pt_min=None, n_const_min=None, eta_max=None, store_constituent_idxs=False):
         return [CheapJet(j, n_const=nc, constituent_idxs=const_idxs) 
             for (j, nc, const_idxs) in self.getPtSortedJets(
                 four_vectors, pt_min, n_const_min, eta_max, get_constituent_idxs=store_constituent_idxs)]
@@ -114,7 +121,9 @@ def compute_jets(jet_helper_obj, pts, etas, phis, fourths, fourth_name, n_procs=
             results = []
             for i, (start, end) in enumerate(zip(starts, ends)):
                 result = pool.apipe(compute_jet_multiproc,
-                    {'radius': jet_helper_obj.radius, 'algo': jet_helper_obj.algo},
+                    {'radius': jet_helper_obj.radius, 'algo': jet_helper_obj.algo,
+                     'pt_min': jet_helper_obj.pt_min, 'n_const_min': jet_helper_obj.n_const_min,
+                     'eta_max': jet_helper_obj.eta_max},
                     *(pts[start:end], etas[start:end], phis[start:end], fourths[start:end], fourth_name, store_constituent_idxs))
                 results.append(result)
             jets = [jet for sublist in results for jet in sublist.get()]

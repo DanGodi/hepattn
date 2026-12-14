@@ -22,12 +22,12 @@ data:
         - sinphi
         - cosphi
 
-    num_objects: &num_particles 1200
-    max_nodes: 1600
+    num_objects: &num_particles 900
+    max_nodes: 1100
 
-    train_path: /storage/agrp/dangod/glow_in_atlas/samples/noPU/train/JZ_all_train.root
-    valid_path: /storage/agrp/dangod/glow_in_atlas/samples/noPU/val/JZ_all_val.root
-    test_path: /storage/agrp/dangod/glow_in_atlas/samples/noPU/test/JZ_all_test.root
+    train_path: /home/projects/fhgross/dangod/glow/noPU_alltracks/JZ_all_train.root
+    valid_path: /home/projects/fhgross/dangod/glow/noPU_alltracks/JZ_all_val.root
+    test_path: /home/projects/fhgross/dangod/glow/noPU_alltracks/JZ_all_test.root
 
     num_workers: 4
     num_train: 10000
